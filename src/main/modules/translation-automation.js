@@ -25,6 +25,10 @@ import {
 } from "./translation-automation-heartbeat.js";
 import { evaluateTranslationAutomationRunGate } from "./translation-automation-gate.js";
 import {
+  matchesExcludedTags,
+  matchesTags,
+} from "./translation-automation-filters.js";
+import {
   classifyTranslationFailure,
   createTranslationWorkState,
   recoverTranslationWorkStates,
@@ -84,72 +88,6 @@ export const enqueueRunningTranslationWork = (work, source = "external") => {
   const code = normalizeCode(work?.source_id || work?.rj_code || work?.id);
   if (!code || !activeQueuedWorkReceiver) return false;
   return activeQueuedWorkReceiver(work, source) === true;
-};
-
-const normalizeTag = (value) =>
-  String(value || "")
-    .normalize("NFKC")
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, "");
-
-const getTagNames = (work) =>
-  (Array.isArray(work?.tags) ? work.tags : [])
-    .flatMap((tag) => {
-      if (typeof tag === "string") return [tag];
-      return [
-        tag?.name,
-        tag?.tag?.name,
-        tag?.attributes?.name,
-        tag?.i18n?.["zh-cn"]?.name,
-        tag?.i18n?.["ja-jp"]?.name,
-        tag?.i18n?.["en-us"]?.name,
-        tag?.tag?.i18n?.["zh-cn"]?.name,
-        tag?.tag?.i18n?.["ja-jp"]?.name,
-        tag?.tag?.i18n?.["en-us"]?.name,
-      ];
-    })
-    .map(normalizeTag)
-    .filter(Boolean);
-
-const normalizeTagRules = (rules) => {
-  const normalized = new Set();
-  const add = (value) => {
-    const tag = normalizeTag(value);
-    if (!tag) return;
-    normalized.add(tag);
-    String(value)
-      .split(/[／/]/)
-      .map(normalizeTag)
-      .filter(Boolean)
-      .forEach((alias) => normalized.add(alias));
-  };
-
-  (Array.isArray(rules) ? rules : []).forEach((rule) => {
-    const rawRule = String(rule || "").trim();
-    if (!rawRule) return;
-
-    rawRule
-      .split(/[\r\n,，;；$]+/)
-      .map((value) => value.trim())
-      .filter(
-        (value) =>
-          value &&
-          !/^-?tagw?\s*[:：]/i.test(value) &&
-          !/^-?lang\s*[:：]/i.test(value) &&
-          !/^duration\s*[:：]/i.test(value) &&
-          !/^rate\s*[:：]/i.test(value),
-      )
-      .forEach(add);
-
-    for (const match of rawRule.matchAll(
-      /\$?-?tagw?\s*[:：]\s*([^$\s,，;；]+)/gi,
-    )) {
-      add(match[1]);
-    }
-  });
-
-  return [...normalized];
 };
 
 const getRuntimeConfig = () => {
@@ -486,17 +424,6 @@ export function getTranslationAutomationStatus() {
     }),
   };
 }
-
-const matchesTags = (work, config) => {
-  const tags = new Set(getTagNames(work));
-  const include = normalizeTagRules(config.includeTags);
-  const exclude = normalizeTagRules(config.excludeTags);
-  if (exclude.some((tag) => tags.has(tag))) return false;
-  if (!include.length) return true;
-  return config.requireAllIncludeTags
-    ? include.every((tag) => tags.has(tag))
-    : include.some((tag) => tags.has(tag));
-};
 
 const collectCodesFromText = (rawText) => [
   ...new Set(
@@ -2664,6 +2591,7 @@ const runOnce = async ({ force = false } = {}) => {
     processed: 0,
     recovered: 0,
     skippedTranslated: 0,
+    skippedExcludedTag: 0,
     failed: 0,
   };
   try {
@@ -2682,15 +2610,28 @@ const runOnce = async ({ force = false } = {}) => {
           normalizeCode(work?.source_id || work?.rj_code || work?.id),
         ) || workHasExistingSubtitle(work),
     );
-    if (translatedQueueWorks.length) {
+    const excludedTagQueueWorks = queueWorks.filter((work) =>
+      matchesExcludedTags(work, config),
+    );
+    const translatedQueueWorkSet = new Set(translatedQueueWorks);
+    const excludedOnlyQueueWorks = excludedTagQueueWorks.filter(
+      (work) => !translatedQueueWorkSet.has(work),
+    );
+    const queueWorksToRemove = queueWorks.filter(
+      (work) =>
+        translatedQueueWorks.includes(work) ||
+        excludedTagQueueWorks.includes(work),
+    );
+    if (queueWorksToRemove.length) {
       setRuntimeStatus(
         "cleanup",
-        `入队前清理 ${translatedQueueWorks.length} 个已翻译作品`,
+        `入队前清理 ${translatedQueueWorks.length} 个已翻译作品、${excludedTagQueueWorks.length} 个排除 Tag 作品`,
       );
-      await removeWorksFromQueue(translatedQueueWorks);
+      await removeWorksFromQueue(queueWorksToRemove);
       summary.skippedTranslated += translatedQueueWorks.length;
+      summary.skippedExcludedTag += excludedOnlyQueueWorks.length;
       queueWorks = queueWorks.filter(
-        (work) => !translatedQueueWorks.includes(work),
+        (work) => !queueWorksToRemove.includes(work),
       );
     }
     summary.queueAfterCleanup = queueWorks.length;
@@ -2778,6 +2719,7 @@ const runOnce = async ({ force = false } = {}) => {
       return { success: true, ...summary, lastRun };
     }
     const worksToProcess = queueWorks
+      .filter((work) => !matchesExcludedTags(work, config))
       .slice(0, Number(config.maxWorksPerCycle))
       .filter((work) => {
         const code = normalizeCode(
@@ -2995,6 +2937,12 @@ const runOnce = async ({ force = false } = {}) => {
         externalTranslatedCodes.has(code) ||
         workHasExistingSubtitle(work)
       ) {
+        return false;
+      }
+      if (matchesExcludedTags(work, config)) {
+        logger.info(
+          `[automation] 拒绝运行中插队 ${code} source=${source}：命中排除 Tag`,
+        );
         return false;
       }
 
